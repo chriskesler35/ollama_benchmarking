@@ -22,7 +22,8 @@ import requests
 
 from gguf_resolver import resolve_gguf
 from gpu_split import optimal_tensor_split, check_fit
-from llama_server import start_server, stop_server, SERVER_HOST, SERVER_PORT
+from llama_server import (start_server, stop_server, SERVER_HOST, SERVER_PORT,
+                          cuda_device_count)
 from ollama_backend import ollama_speed, ollama_unload, supports_generate
 
 VERSION = "1.0.0"
@@ -150,9 +151,15 @@ def measure_speed(model: str, gguf: str, verbose: bool, progress_cb=None) -> dic
         stop_server(server)
         time.sleep(2)
 
-    return {"model_name": model, "engine": "llama.cpp", "status": "ok",
-            "tensor_split": tensor_split, "avg_tokens_per_sec": avg,
-            "avg_time_ms": avg_ms, "load_time_ms": load_ms}
+    result = {"model_name": model, "engine": "llama.cpp", "status": "ok",
+              "tensor_split": tensor_split, "avg_tokens_per_sec": avg,
+              "avg_time_ms": avg_ms, "load_time_ms": load_ms}
+    # Guard: if llama-server has no CUDA device, this ran on CPU - mark it so the
+    # (~10x slower) number isn't mistaken for a dual-GPU result.
+    if cuda_device_count() == 0:
+        result["device"] = "cpu"
+        result["note"] = "No CUDA device detected - measured on CPU, not GPU."
+    return result
 
 
 def measure_speed_cloud(model: str, verbose: bool) -> dict:

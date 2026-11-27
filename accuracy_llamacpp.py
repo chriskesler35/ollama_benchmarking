@@ -24,7 +24,8 @@ import requests
 from accuracy_prompts import ACCURACY_TASKS, CATEGORIES, score_task, clean_response
 from gguf_resolver import resolve_gguf
 from gpu_split import optimal_tensor_split, check_fit
-from llama_server import start_server, stop_server, SERVER_HOST, SERVER_PORT
+from llama_server import (start_server, stop_server, SERVER_HOST, SERVER_PORT,
+                          cuda_device_count)
 from ollama_backend import (ollama_generate_text, ollama_unload,
                              supports_generate, model_capabilities)
 
@@ -203,6 +204,12 @@ def benchmark_model_accuracy(model: str, gguf: str, verbose: bool, progress_cb=N
     if note:
         result["note"] = note
         result.pop("tensor_split", None)
+    # Guard: a llama.cpp run with no CUDA device actually ran on CPU - mark it so
+    # the score isn't filed as a dual-GPU result (accuracy is unaffected, but the
+    # engine label would otherwise be misleading).
+    if engine == "llama.cpp" and cuda_device_count() == 0:
+        result["device"] = "cpu"
+        result.setdefault("note", "No CUDA device detected - scored on CPU, not GPU.")
     return result
 
 

@@ -25,18 +25,28 @@ from accuracy_prompts import ACCURACY_TASKS, CATEGORIES, score_task, clean_respo
 from gguf_resolver import resolve_gguf
 from gpu_split import optimal_tensor_split, check_fit
 from llama_server import start_server, stop_server, SERVER_HOST, SERVER_PORT
-from ollama_backend import ollama_generate_text, ollama_unload, supports_generate
+from ollama_backend import (ollama_generate_text, ollama_unload,
+                             supports_generate, model_capabilities)
 
 VERSION = "1.0.0"
 
-SERVER_CTX = 4096
-MAX_TOKENS = 1024  # caps runaway reasoning models
-# Cloud reasoning models spend this budget on `thinking` BEFORE emitting
-# `response`, and only `response` is scored - so a budget that runs out
-# mid-thought returns an empty string and scores 0, indistinguishable from a
-# wrong answer. Local models are capped lower because their cost is wall-clock
-# across ~29 models; cloud cost is per-token and a higher ceiling is only
-# charged if actually used (well-behaved models stop at done_reason=stop).
+SERVER_CTX = 4096          # context window for plain (non-reasoning) models
+MAX_TOKENS = 1024          # output budget for plain models
+
+# Reasoning models (Ollama 'thinking' capability) spend most of their output
+# budget on hidden reasoning BEFORE the scored answer - the chat endpoint's
+# completion_tokens counts reasoning + answer together. A 1024 cap cuts them off
+# mid-thought (finish_reason=length), so the answer is never emitted and the
+# task false-fails 0%, indistinguishable from a wrong answer. Give them a bigger
+# ceiling and a wider context (prompt + output must BOTH fit inside ctx). Well-
+# behaved models stop early, so the higher ceiling only costs wall-clock on the
+# hard tasks that were previously being truncated - exactly the ones to rescue.
+REASONING_MAX_TOKENS = 4096
+REASONING_CTX = 8192
+
+# Cloud models are billed per-token and a higher ceiling is only charged if
+# actually used (well-behaved models stop at done_reason=stop), so cloud always
+# gets the larger budget.
 CLOUD_MAX_TOKENS = 4096
 HEALTH_TIMEOUT = 240
 REQUEST_TIMEOUT = 180
@@ -122,12 +132,12 @@ def discover_models(host: str, port: int) -> List[str]:
     return [n for n in names if keep(n) and supports_generate(n, host, port)]
 
 
-def ask_model(prompt: str) -> str:
+def ask_model(prompt: str, max_tokens: int = MAX_TOKENS) -> str:
     """Chat-completions request - applies the model's template via llama.cpp."""
     r = requests.post(
         f"http://{SERVER_HOST}:{SERVER_PORT}/v1/chat/completions",
         json={"messages": [{"role": "user", "content": prompt}],
-              "temperature": 0, "max_tokens": MAX_TOKENS},
+              "temperature": 0, "max_tokens": max_tokens},
         timeout=REQUEST_TIMEOUT)
     r.raise_for_status()
     return r.json()["choices"][0]["message"]["content"]
@@ -145,20 +155,29 @@ def benchmark_model_accuracy(model: str, gguf: str, verbose: bool, progress_cb=N
                 "model_gb": fit["model_gb"], "budget_gb": fit["budget_gb"],
                 "by_category": {}, "task_results": []}
 
+    # Reasoning models ('thinking') burn their output budget on hidden reasoning
+    # before the scored answer, so they need a bigger ceiling and a wider context
+    # or they get cut off mid-thought and false-fail (see REASONING_MAX_TOKENS).
+    reasoning = "thinking" in (model_capabilities(model) or [])
+    max_tokens = REASONING_MAX_TOKENS if reasoning else MAX_TOKENS
+    ctx = REASONING_CTX if reasoning else SERVER_CTX
+    if reasoning:
+        print(f"    reasoning model -> {max_tokens}-token answer budget, {ctx} ctx")
+
     tensor_split = optimal_tensor_split()
     print(f"    tensor-split {tensor_split} (weighted by free VRAM)")
-    server, err = start_server(gguf, tensor_split, SERVER_CTX, 1)
+    server, err = start_server(gguf, tensor_split, ctx, 1)
 
     engine = "llama.cpp"
     note = None
     if server:
-        ask = ask_model  # llama.cpp chat-completions
+        ask = lambda prompt: ask_model(prompt, max_tokens)  # llama.cpp chat-completions
     else:
         # llama.cpp can't run it - fall back to Ollama (which can)
         print(f"    [llama.cpp failed: {err['reason'][:60]}...] -> falling back to Ollama")
         engine = "ollama"
         note = "Scored via Ollama - GGUF not loadable by llama.cpp."
-        ask = lambda prompt: ollama_generate_text(model, prompt, MAX_TOKENS)
+        ask = lambda prompt: ollama_generate_text(model, prompt, max_tokens)
 
     try:
         task_results = run_tasks(ask, verbose, progress_cb)
